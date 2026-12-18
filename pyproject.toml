@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sterling-doc-search"
+version = "0.1.0"
+description = "Local TUI search with Ollama System One reranking for Sterling documentation"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+sterling-search = "sterling_doc_search.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
