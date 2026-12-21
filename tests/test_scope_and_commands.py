@@ -113,13 +113,29 @@ class IntentAndIdentifierTests(unittest.TestCase):
             "java interface service operation",
         ):
             self.assertEqual(infer_scope_intent(query), "oob", query)
+        self.assertEqual(infer_scope_intent("send message API"), "oob")
+        self.assertEqual(infer_scope_intent("order message"), "schema")
+        self.assertEqual(infer_scope_intent("order message schema"), "schema")
         self.assertIsNone(infer_scope_intent("order status update"))
         self.assertIsNone(infer_scope_intent("YFSValidateExternalPromotionsUE"))
         self.assertEqual(
             infer_query_intent("which property controls bulk message sending"),
             (None, "property"),
         )
+        for query in (
+            "bulk message sending setting",
+            "bulk message sending settings",
+            "bulk message sending tunable",
+            "bulk message sending controlled by",
+        ):
+            self.assertEqual(infer_query_intent(query), (None, "property"), query)
+        self.assertEqual(
+            infer_query_intent("REST endpoint for order"), (None, "rest")
+        )
+        self.assertEqual(infer_query_intent("order swagger docs"), (None, "rest"))
+        self.assertIsNone(infer_scope_intent("REST endpoint for order"))
         self.assertEqual(strip_scope_cues("which user exit validates order"), "which validates order")
+        self.assertEqual(strip_scope_cues("REST endpoint for order"), "for order")
 
     def test_camel_case_order_insensitive_identifier_matching(self):
         self.assertEqual(
@@ -194,6 +210,18 @@ class ScopeSearchTests(unittest.TestCase):
             "fallbackOob API",
             "zzzuniqueterm creates an order fallback documentation.",
         )
+        write_html(
+            cls.docs,
+            f"{oob}/sendMessage.html",
+            "sendMessage API",
+            "sendMessage sends a message through the order API.",
+        )
+        write_html(
+            cls.docs,
+            f"{oob}/weakBatchOob.html",
+            "weakBatchOob API",
+            "batch helper creates an order fallback documentation.",
+        )
         ue = "api_javadocs/com/yantra/yfs/japi/ue"
         write_html(
             cls.docs,
@@ -253,6 +281,24 @@ class ScopeSearchTests(unittest.TestCase):
         )
         write_html(
             cls.docs,
+            "restdoc/groups/order/index.html",
+            "Order REST Resource Group",
+            "Order REST resource group. GET /order retrieves order details through the REST endpoint.",
+        )
+        write_html(
+            cls.docs,
+            "restdoc/groups/order/com.ibm.sterling.order.Order.html",
+            "Order REST Resource",
+            "Order REST endpoint for order lookup and maintenance.",
+        )
+        write_html(
+            cls.docs,
+            "restdoc/groups/queue/com.ibm.sterling.queue.Dispatch.html",
+            "Queue Dispatch REST Resource",
+            "batch dispatch agents queue documentation for REST clients.",
+        )
+        write_html(
+            cls.docs,
             "api_javadocs/allclasses-index.html",
             "All Classes",
             "createOrder nav page uniqueNavTerm",
@@ -284,6 +330,11 @@ class ScopeSearchTests(unittest.TestCase):
                     "Controls bulk message sending for agents.",
                 ),
                 (
+                    "agent.bulk.sender.dispatch",
+                    "Integer",
+                    "Controls batch dispatch agents queue size.",
+                ),
+                (
                     "YFS_OPPORTUNITY.personalinfoattributes",
                     "String",
                     "This property controls deletion and restriction of XML names.",
@@ -297,7 +348,7 @@ class ScopeSearchTests(unittest.TestCase):
             f"{rows}</TABLE></HTML>",
             encoding="utf-8",
         )
-        index_corpus(cls.db, cls.docs, ["api", "property"])
+        index_corpus(cls.db, cls.docs, ["api", "rest", "property"])
 
     @classmethod
     def tearDownClass(cls):
@@ -381,6 +432,76 @@ class ScopeSearchTests(unittest.TestCase):
         self.assertEqual(results[0].identifier, "YFSExactSchemaIdentifier")
         self.assertTrue(results[0].exact)
         self.assertEqual(results[0].api_scope, "schema")
+
+    def test_property_setting_intent_beats_soft_schema_cues(self):
+        results = search(
+            self.db,
+            "bulk message sending setting",
+            ["api", "rest", "property"],
+            limit=5,
+        )
+        self.assertEqual(results[0].kind, "property")
+        self.assertEqual(results[0].identifier, "agent.bulk.sender.enabled")
+
+        results, warning, scope_used, effective_kinds = _search_detailed(
+            self.db, "send message API", ["api"], limit=5, scope="auto"
+        )
+        self.assertIsNone(warning)
+        self.assertEqual(scope_used, "oob")
+        self.assertEqual(effective_kinds, ["api"])
+        self.assertTrue(results)
+        self.assertEqual(results[0].identifier, "sendMessage")
+        self.assertEqual(results[0].api_scope, "oob")
+
+        results, warning, scope_used, _ = _search_detailed(
+            self.db, "order message", ["api"], limit=5, scope="auto"
+        )
+        self.assertIsNone(warning)
+        self.assertEqual(scope_used, "schema")
+        self.assertTrue(results)
+        self.assertTrue(all(result.api_scope == "schema" for result in results))
+
+    def test_rest_intent_narrows_default_kinds_and_strips_cues(self):
+        results, warning, scope_used, effective_kinds = _search_detailed(
+            self.db,
+            "REST endpoint for order",
+            ["api", "rest", "property"],
+            limit=5,
+            scope="auto",
+        )
+        self.assertIsNone(warning)
+        self.assertEqual(scope_used, "auto")
+        self.assertEqual(effective_kinds, ["rest"])
+        self.assertTrue(results)
+        self.assertEqual(results[0].kind, "rest")
+
+        _, _, _, explicit_effective = _search_detailed(
+            self.db,
+            "REST endpoint for order",
+            ["api", "rest", "property"],
+            limit=5,
+            scope="auto",
+            explicit_kinds=True,
+        )
+        self.assertEqual(explicit_effective, ["api", "rest", "property"])
+
+    def test_auto_ranking_does_not_bury_non_api_kinds_behind_oob(self):
+        results = search(
+            self.db,
+            "batch dispatch agents",
+            ["api", "rest", "property"],
+            limit=10,
+        )
+        positions = {result.kind: [] for result in results}
+        for index, result in enumerate(results):
+            positions[result.kind].append(index)
+        self.assertTrue(positions["property"])
+        self.assertTrue(positions["rest"])
+        self.assertTrue(positions["api"])
+        first_api = min(positions["api"])
+        self.assertLess(min(positions["property"]), first_api)
+        self.assertLess(min(positions["rest"]), first_api)
+        self.assertNotEqual(results[0].kind, "api")
 
     def test_explicit_scope_filters_before_candidate_limit_and_schema_cannot_crowd_out(self):
         oob_results = search(

@@ -54,7 +54,7 @@ NAV_API_PATHS = (
     "api_javadocs/serialized-form.html",
 )
 API_SCOPE_PRIORITY = {"oob": 0, "ue": 1, "other": 2, "schema": 3}
-KIND_PRIORITY = {"api": 0, "property": 0, "rest": 1, "core": 3}
+KIND_PRIORITY = {"api": 0, "property": 0, "rest": 0, "core": 3}
 STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
     "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "to",
@@ -72,15 +72,27 @@ _UE_CUE_PATTERNS = (
     r"(?<![a-z0-9_])overrides?(?![a-z0-9_])",
     r"(?<![a-z0-9_])hooks?(?![a-z0-9_])",
 )
-_SCHEMA_CUE_PATTERNS = (
+_STRONG_SCHEMA_CUE_PATTERNS = (
     r"(?<![a-z0-9_])xsds?(?![a-z0-9_])",
     r"(?<![a-z0-9_])xml(?![a-z0-9_])",
     r"(?<![a-z0-9_])json(?![a-z0-9_])",
     r"(?<![a-z0-9_])schemas?(?![a-z0-9_])",
-    r"(?<![a-z0-9_])payloads?(?![a-z0-9_])",
-    r"(?<![a-z0-9_])messages?(?![a-z0-9_])",
     r"(?<![a-z0-9_])request\s*/\s*response[-\s]+templates?(?![a-z0-9_])",
     r"(?<![a-z0-9_])(?:request|response|message)[-\s]+templates?(?![a-z0-9_])",
+)
+_SOFT_SCHEMA_CUE_PATTERNS = (
+    r"(?<![a-z0-9_])payloads?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])messages?(?![a-z0-9_])",
+)
+_SCHEMA_CUE_PATTERNS = _STRONG_SCHEMA_CUE_PATTERNS + _SOFT_SCHEMA_CUE_PATTERNS
+_REST_CUE_PATTERNS = (
+    r"(?<![a-z0-9_])rest(?:ful)?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])endpoints?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])https?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])urls?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])uris?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])swagger(?![a-z0-9_])",
+    r"(?<![a-z0-9_])openapi(?![a-z0-9_])",
 )
 _OOB_CUE_PATTERNS = (
     r"(?<![a-z0-9_])apis?(?![a-z0-9_])",
@@ -92,7 +104,10 @@ _OOB_CUE_PATTERNS = (
     r"(?<![a-z0-9_])operations?(?![a-z0-9_])",
     r"(?<![a-z0-9_])services?(?![a-z0-9_])",
 )
-_PROPERTY_CUE_PATTERN = r"(?<![a-z0-9_])propert(?:y|ies)(?![a-z0-9_])"
+_PROPERTY_CUE_PATTERN = (
+    r"(?<![a-z0-9_])(?:propert(?:y|ies)|settings?|tunables?)(?![a-z0-9_])"
+)
+_PROPERTY_PHRASE_PATTERN = r"(?<![a-z0-9_])controlled[-\s]+by(?![a-z0-9_])"
 _SCOPE_CUE_WORDS = frozenset({
     "api", "apis", "oob", "out", "box", "java", "javadoc", "javadocs",
     "method", "methods", "interface", "interfaces", "operation", "operations",
@@ -101,7 +116,10 @@ _SCOPE_CUE_WORDS = frozenset({
     "customizations", "customisation", "customisations", "override", "overrides",
     "hook", "hooks", "xsd", "xsds", "xml", "json", "schema", "schemas",
     "payload", "payloads", "message", "messages", "request", "response",
-    "template", "templates", "property", "properties",
+    "template", "templates", "property", "properties", "setting", "settings",
+    "tunable", "tunables", "controlled", "rest", "restful", "endpoint",
+    "endpoints", "http", "https", "url", "urls", "uri", "uris", "swagger",
+    "openapi",
 })
 _IDENTIFIER_SYNONYMS = {
     "update": {"update", "change", "modify", "edit", "set"},
@@ -725,23 +743,43 @@ def _matches_cue(query: str, patterns: tuple[str, ...]) -> bool:
     return any(re.search(pattern, lower) for pattern in patterns)
 
 
+def has_rest_cue(query: str) -> bool:
+    return _matches_cue(query, _REST_CUE_PATTERNS)
+
+
 def has_property_cue(query: str) -> bool:
-    return bool(re.search(_PROPERTY_CUE_PATTERN, query.lower()))
+    lower = query.lower()
+    if re.search(_PROPERTY_CUE_PATTERN, lower):
+        return True
+    if not re.search(_PROPERTY_PHRASE_PATTERN, lower):
+        return False
+    return not (
+        _matches_cue(query, _UE_CUE_PATTERNS)
+        or _matches_cue(query, _STRONG_SCHEMA_CUE_PATTERNS)
+        or _matches_cue(query, _OOB_CUE_PATTERNS)
+        or has_rest_cue(query)
+    )
 
 
 def infer_scope_intent(query: str) -> str | None:
+    if has_property_cue(query) or has_rest_cue(query):
+        return None
     if _matches_cue(query, _UE_CUE_PATTERNS):
         return "ue"
-    if _matches_cue(query, _SCHEMA_CUE_PATTERNS):
+    if _matches_cue(query, _STRONG_SCHEMA_CUE_PATTERNS):
         return "schema"
     if _matches_cue(query, _OOB_CUE_PATTERNS):
         return "oob"
+    if _matches_cue(query, _SOFT_SCHEMA_CUE_PATTERNS):
+        return "schema"
     return None
 
 
 def infer_query_intent(query: str) -> tuple[str | None, str | None]:
     if has_property_cue(query):
         return None, "property"
+    if has_rest_cue(query):
+        return None, "rest"
     return infer_scope_intent(query), None
 
 
@@ -749,8 +787,11 @@ def strip_scope_cues(query: str) -> str:
     text = query
     for pattern in (
         *_UE_CUE_PATTERNS,
-        *_SCHEMA_CUE_PATTERNS,
+        *_STRONG_SCHEMA_CUE_PATTERNS,
+        *_SOFT_SCHEMA_CUE_PATTERNS,
         *_OOB_CUE_PATTERNS,
+        *_REST_CUE_PATTERNS,
+        _PROPERTY_PHRASE_PATTERN,
         _PROPERTY_CUE_PATTERN,
     ):
         text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
@@ -887,8 +928,23 @@ def _search_detailed(
     ):
         effective_kinds = ["property"]
         property_intent = True
+    rest_intent = False
+    if (
+        not property_intent
+        and scope in ("auto", "all")
+        and not explicit_kinds
+        and "rest" in effective_kinds
+        and has_rest_cue(query)
+    ):
+        effective_kinds = ["rest"]
+        rest_intent = True
     inferred_scope = None
-    if scope == "auto" and not property_intent and "api" in effective_kinds:
+    if (
+        scope == "auto"
+        and not property_intent
+        and not rest_intent
+        and "api" in effective_kinds
+    ):
         inferred_scope = infer_scope_intent(query)
     hard_scope = None
     if scope in ("oob", "ue", "schema"):
@@ -896,7 +952,7 @@ def _search_detailed(
     elif inferred_scope:
         hard_scope = inferred_scope
     search_query = query
-    if scope != "all" and "api" in effective_kinds:
+    if rest_intent or (scope != "all" and "api" in effective_kinds):
         stripped = strip_scope_cues(query)
         if stripped and _query_expression(stripped)[0]:
             search_query = stripped
@@ -1046,7 +1102,7 @@ def _search_detailed(
                 if preference_mode == "all":
                     return 0
                 if result.kind != "api":
-                    return 2
+                    return 0
                 return API_SCOPE_PRIORITY.get(result.api_scope, 2)
 
             results.sort(

@@ -71,9 +71,9 @@ API results are labeled with their scope and package, for example `[API·OOB] cr
 - Other `com/...` API Javadocs — `other`
 - Javadoc navigation pages are excluded from the index
 
-Use `--scope auto|oob|ue|schema|all` on `search` or `tui` (default `auto`). Explicit scopes filter in SQL before the candidate limit. In `auto` mode, query cues select a scope: user-exit terms such as “user exit”, “UE”, “extension point”, “customization”, “override”, or “hook” prefer `ue`; “XSD”, “XML”, “JSON”, “schema”, “payload”, “message”, or “template” prefer `schema`; API terms such as “API”, “OOB”, “Java”, “method”, “interface”, or “operation” prefer `oob`; property questions prefer property entries. With no scope cues, OOB APIs are preferred, then user exits, other APIs, and schemas, so schema docs cannot crowd out API results. Exact identifiers still match across scopes. If an explicit or inferred scope has no hits, search falls back to a broader scope and reports a warning.
+Use `--scope auto|oob|ue|schema|all` on `search` or `tui` (default `auto`). Explicit scopes filter in SQL before the candidate limit. In `auto` mode, query cues select a scope: user-exit terms such as “user exit”, “UE”, “extension point”, “customization”, “override”, or “hook” prefer `ue`; strong schema terms such as “XSD”, “XML”, “JSON”, “schema”, or “template” prefer `schema`; API terms such as “API”, “OOB”, “Java”, “method”, “interface”, or “operation” prefer `oob`; property questions (including “setting(s)”, “tunable”, or “controlled by”) prefer property entries. Generic “message”/“payload” wording is a soft schema cue: it prefers `schema` only when no stronger intent (property or explicit API/OOB wording) wins, so “order message” prefers schema while “send message API” stays OOB. REST wording such as “REST”, “restful”, “endpoint”, “HTTP(S)”, “URL/URI”, “Swagger”, or “OpenAPI” narrows the default kinds to REST docs and removes the cue words from the FTS query. With no cues, API results prefer OOB, then user exits, other APIs, and schemas, so schema docs cannot crowd out API results; non-API kinds (property, REST) share the top scope priority with OOB so they are not unconditionally buried behind OOB APIs. Exact identifiers still match across scopes. If an explicit or inferred scope has no hits, search falls back to a broader scope and reports a warning.
 
-Identifiers are matched by camelCase/word tokens, order-insensitively: a query such as `order status update` matches `changeOrderStatus` and `updateOrderStatus` (including conservative word variants such as update/change). Exact identifier matches rank highest, followed by identifier-token matches, scope priority, kind priority, identifier precision, and BM25. `--scope all` disables scope preference. Lexical-only checks work without a model via `--no-rerank`, for example:
+Identifiers are matched by camelCase/word tokens, order-insensitively: a query such as `order status update` matches `changeOrderStatus` and `updateOrderStatus` (including conservative word variants such as update/change). Exact identifier matches rank highest, followed by identifier-token matches, scope priority, kind priority (core docs are demoted), identifier precision, and BM25. `--scope all` disables scope preference. Lexical-only checks work without a model via `--no-rerank`, for example:
 
 ```bash
 ./sterling-search search "which API creates an order" --no-rerank
@@ -81,6 +81,8 @@ Identifiers are matched by camelCase/word tokens, order-insensitively: a query s
 ./sterling-search search "order status update" --no-rerank
 ./sterling-search search "XSD for order" --no-rerank --scope auto
 ./sterling-search search "which property controls bulk message sending" --no-rerank
+./sterling-search search "bulk message sending setting" --no-rerank
+./sterling-search search "REST endpoint for order" --no-rerank
 ```
 
 Property lookups can use either the exact dotted key or a natural-language description:
