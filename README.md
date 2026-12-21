@@ -27,17 +27,61 @@ By default, the sidecar index lives under `data/indexes/`, named from the canoni
 
 ## Terminal UI
 
-Run `./sterling-search` or `./sterling-search tui`. The header shows the selected docs root, version, index, and AI provider/model (local or cloud). Type a question and press Enter; `/` edits the current query, and `r` reruns it.
+Run `./sterling-search` or `./sterling-search tui`. The header shows the selected docs root, version, index, and AI provider/model (local or cloud). The status bar shows the active kind, scope, provider, and AI state. Type a question and press Enter; `e` edits the current query, and `r` reruns it.
 
 | Key | Action |
 |---|---|
 | `j` / `k` or arrows | Move through results |
 | `[` / `]` or Page Up / Page Down | Scroll selected-document details |
 | `a` | Toggle System One ranking and rerun |
+| `/` | Open the slash-command prompt |
+| `e` | Edit the current query |
 | `o` | Open the selected source document in the system browser |
 | `q` | Quit |
 
-The interface shows search/ranking status, selected source, excerpt, BM25 score, System One candidate probability, and model confidence. If the model is unavailable, the lexical results remain visible along with the reason.
+The interface shows search/ranking status, selected kind/scope/package, source, excerpt, BM25 score, System One candidate probability, and model confidence. If the model is unavailable, the lexical results remain visible along with the reason.
+
+### Slash commands
+
+Typing `/` opens a command prompt with matching suggestions and descriptions. `Tab` completes (or cycles through) suggestions, `Enter` runs the command, and `Esc` cancels.
+
+| Command | Action |
+|---|---|
+| `/help` | Show slash-command help |
+| `/api <q>` | Search OOB Java APIs only |
+| `/ue <q>` | Search user exits (`japi/ue`) only |
+| `/schema <q>` | Search XSD/XML/JSON schema and message docs only |
+| `/property <q>` | Search property reference entries only |
+| `/rest <q>` | Search REST API docs only |
+| `/all <q>` | Search all kinds and scopes with no scope preference |
+| `/scope auto\|oob\|ue\|schema\|all` | Set the search scope (reruns an active query) |
+| `/ai on\|off` | Enable or disable System One reranking |
+| `/provider local\|sarvam\|remote` | Switch provider; reports missing configuration without making a request |
+| `/limit N` | Set the maximum number of results |
+| `/clear` | Clear results and the current query |
+| `/quit` | Exit the TUI |
+
+## Scopes and package-aware ranking
+
+API results are labeled with their scope and package, for example `[API·OOB] createOrder — com.yantra.api.omp.order`, `[API·UE]`, `[API·OTHER]`, or `[SCHEMA]`. Scope metadata is derived from the document path:
+
+- `api_javadocs/com/yantra/api/...` — Out-of-box Java APIs (`oob`)
+- `api_javadocs/com/yantra/**/japi/ue/...` — User exits (`ue`)
+- `api_javadocs/XSD|XML|JSON/...` — Schema and message docs (`schema`)
+- Other `com/...` API Javadocs — `other`
+- Javadoc navigation pages are excluded from the index
+
+Use `--scope auto|oob|ue|schema|all` on `search` or `tui` (default `auto`). Explicit scopes filter in SQL before the candidate limit. In `auto` mode, query cues select a scope: user-exit terms such as “user exit”, “UE”, “extension point”, “customization”, “override”, or “hook” prefer `ue`; “XSD”, “XML”, “JSON”, “schema”, “payload”, “message”, or “template” prefer `schema`; API terms such as “API”, “OOB”, “Java”, “method”, “interface”, or “operation” prefer `oob`; property questions prefer property entries. With no scope cues, OOB APIs are preferred, then user exits, other APIs, and schemas, so schema docs cannot crowd out API results. Exact identifiers still match across scopes. If an explicit or inferred scope has no hits, search falls back to a broader scope and reports a warning.
+
+Identifiers are matched by camelCase/word tokens, order-insensitively: a query such as `order status update` matches `changeOrderStatus` and `updateOrderStatus` (including conservative word variants such as update/change). Exact identifier matches rank highest, followed by identifier-token matches, scope priority, kind priority, identifier precision, and BM25. `--scope all` disables scope preference. Lexical-only checks work without a model via `--no-rerank`, for example:
+
+```bash
+./sterling-search search "which API creates an order" --no-rerank
+./sterling-search search "which user exit validates order" --no-rerank
+./sterling-search search "order status update" --no-rerank
+./sterling-search search "XSD for order" --no-rerank --scope auto
+./sterling-search search "which property controls bulk message sending" --no-rerank
+```
 
 Property lookups can use either the exact dotted key or a natural-language description:
 

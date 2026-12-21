@@ -17,7 +17,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 
@@ -32,12 +32,29 @@ DEFAULT_SARVAM_ENDPOINT = "https://api.sarvam.ai/v2/systemone"
 DEFAULT_REMOTE_ENDPOINT_ENV = "STERLING_MODEL_ENDPOINT"
 DEFAULT_KINDS = ["api", "rest", "property"]
 PROPERTY_INDEX_VERSION = "1"
+SCOPE_METADATA_VERSION = "2"
+SCOPES = ("auto", "oob", "ue", "schema", "all")
 KINDS = {
     "api": ("api_javadocs", {".html", ".xml", ".xsd", ".json"}),
     "rest": ("restdoc", {".html"}),
     "property": ("propertydocs", {".html"}),
     "core": ("core_javadocs", {".html", ".xml"}),
 }
+NAV_API_PATHS = (
+    "api_javadocs/allclasses-index.html",
+    "api_javadocs/allpackages-index.html",
+    "api_javadocs/constant-values.html",
+    "api_javadocs/deprecated-list.html",
+    "api_javadocs/help-doc.html",
+    "api_javadocs/index-all.html",
+    "api_javadocs/index.html",
+    "api_javadocs/overview-summary.html",
+    "api_javadocs/overview-tree.html",
+    "api_javadocs/search.html",
+    "api_javadocs/serialized-form.html",
+)
+API_SCOPE_PRIORITY = {"oob": 0, "ue": 1, "other": 2, "schema": 3}
+KIND_PRIORITY = {"api": 0, "property": 0, "rest": 1, "core": 3}
 STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
     "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "to",
@@ -45,6 +62,62 @@ STOP_WORDS = {
 }
 TOKEN_RE = re.compile(r"[A-Za-z0-9_$.-]+")
 WORD_RE = re.compile(r"[A-Za-z0-9_$]+")
+
+_UE_CUE_PATTERNS = (
+    r"(?<![a-z0-9_])user[-\s]+exits?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])ues?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])japi[.\s/-]+ue(?![a-z0-9_])",
+    r"(?<![a-z0-9_])extension[-\s]+points?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])customi[sz]ations?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])overrides?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])hooks?(?![a-z0-9_])",
+)
+_SCHEMA_CUE_PATTERNS = (
+    r"(?<![a-z0-9_])xsds?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])xml(?![a-z0-9_])",
+    r"(?<![a-z0-9_])json(?![a-z0-9_])",
+    r"(?<![a-z0-9_])schemas?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])payloads?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])messages?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])request\s*/\s*response[-\s]+templates?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])(?:request|response|message)[-\s]+templates?(?![a-z0-9_])",
+)
+_OOB_CUE_PATTERNS = (
+    r"(?<![a-z0-9_])apis?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])oob(?![a-z0-9_])",
+    r"(?<![a-z0-9_])out[-\s]+of[-\s]+(?:the[-\s]+)?box(?![a-z0-9_])",
+    r"(?<![a-z0-9_])java(?:docs?)?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])methods?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])interfaces?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])operations?(?![a-z0-9_])",
+    r"(?<![a-z0-9_])services?(?![a-z0-9_])",
+)
+_PROPERTY_CUE_PATTERN = r"(?<![a-z0-9_])propert(?:y|ies)(?![a-z0-9_])"
+_SCOPE_CUE_WORDS = frozenset({
+    "api", "apis", "oob", "out", "box", "java", "javadoc", "javadocs",
+    "method", "methods", "interface", "interfaces", "operation", "operations",
+    "service", "services", "user", "users", "exit", "exits", "ue", "ues",
+    "japi", "extension", "extensions", "point", "points", "customization",
+    "customizations", "customisation", "customisations", "override", "overrides",
+    "hook", "hooks", "xsd", "xsds", "xml", "json", "schema", "schemas",
+    "payload", "payloads", "message", "messages", "request", "response",
+    "template", "templates", "property", "properties",
+})
+_IDENTIFIER_SYNONYMS = {
+    "update": {"update", "change", "modify", "edit", "set"},
+    "change": {"change", "update", "modify", "edit"},
+    "modify": {"modify", "change", "update", "edit"},
+    "edit": {"edit", "change", "update", "modify"},
+    "create": {"create", "add", "new"},
+    "add": {"add", "create"},
+    "delete": {"delete", "remove"},
+    "remove": {"remove", "delete"},
+    "get": {"get", "retrieve", "fetch"},
+    "retrieve": {"retrieve", "get", "fetch"},
+    "validate": {"validate", "validation", "verify", "check"},
+    "verify": {"verify", "validate", "check"},
+    "check": {"check", "validate", "verify"},
+}
 
 
 class _HTMLText(HTMLParser):
@@ -131,6 +204,8 @@ class SearchResult:
     exact: bool
     relevance: float | None = None
     identifier_match: bool = False
+    package: str = ""
+    api_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -147,6 +222,8 @@ class SearchOutcome:
     results: list[SearchResult]
     ranking: ModelRanking | None = None
     warning: str | None = None
+    scope_used: str | None = None
+    effective_kinds: tuple[str, ...] = ()
 
 
 class ModelUnavailableError(OSError):
@@ -255,6 +332,86 @@ def _delete_document(connection: sqlite3.Connection, row_id: int) -> None:
     connection.execute("DELETE FROM documents WHERE id = ?", (row_id,))
 
 
+def classify_api_path(path: str) -> tuple[str, str]:
+    """Return (package, api_scope) for an API documentation path."""
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    lower = normalized.lower()
+    if lower in NAV_API_PATHS:
+        return "", "nav"
+    parts = [part for part in normalized.split("/") if part]
+    package = ""
+    if parts and parts[0].lower() == "api_javadocs" and len(parts) > 2:
+        package = ".".join(parts[1:-1])
+    suffix = PurePosixPath(lower).suffix
+    is_schema = (
+        len(parts) > 2
+        and parts[0].lower() == "api_javadocs"
+        and parts[1].lower() in {"xsd", "xml", "json"}
+    ) or suffix in {".xsd", ".xml", ".json"}
+    if is_schema:
+        schema_label = ""
+        if (
+            len(parts) > 1
+            and parts[0].lower() == "api_javadocs"
+            and parts[1].lower() in {"xsd", "xml", "json"}
+        ):
+            schema_label = parts[1].upper()
+        return schema_label, "schema"
+    if lower.startswith("api_javadocs/com/yantra/api/"):
+        return package, "oob"
+    if "/japi/ue/" in f"/{lower}/":
+        return package, "ue"
+    return package, "other"
+
+
+def classify_document_path(kind: str, path: str) -> tuple[str, str]:
+    if kind != "api":
+        return "", ""
+    return classify_api_path(path)
+
+
+def _ensure_scope_columns(connection: sqlite3.Connection) -> bool:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(documents)")}
+    added = False
+    if "package" not in columns:
+        connection.execute(
+            "ALTER TABLE documents ADD COLUMN package TEXT NOT NULL DEFAULT ''"
+        )
+        added = True
+    if "api_scope" not in columns:
+        connection.execute(
+            "ALTER TABLE documents ADD COLUMN api_scope TEXT NOT NULL DEFAULT ''"
+        )
+        added = True
+    return added
+
+
+def _migrate_scope_metadata(connection: sqlite3.Connection) -> None:
+    updates: list[tuple[str, str, int]] = []
+    nav_ids: list[int] = []
+    for row_id, kind, path in connection.execute(
+        "SELECT id, kind, path FROM documents"
+    ):
+        package, api_scope = classify_document_path(kind, path)
+        if kind == "api" and api_scope == "nav":
+            nav_ids.append(row_id)
+        else:
+            updates.append((package, api_scope, row_id))
+    for row_id in nav_ids:
+        _delete_document(connection, row_id)
+    if updates:
+        connection.executemany(
+            "UPDATE documents SET package = ?, api_scope = ? WHERE id = ?",
+            updates,
+        )
+    connection.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?, ?)",
+        ("scope_metadata_version", SCOPE_METADATA_VERSION),
+    )
+
+
 def _index_property_files(
     connection: sqlite3.Connection,
     docs_root: Path,
@@ -286,8 +443,9 @@ def _index_property_files(
         for stored_path, title, identifier, body in _property_documents(path, relative):
             cursor = connection.execute(
                 """
-                INSERT INTO documents (path, kind, title, identifier, body, mtime_ns, size)
-                VALUES (?, 'property', ?, ?, ?, ?, ?)
+                INSERT INTO documents
+                    (path, kind, title, identifier, body, mtime_ns, size, package, api_scope)
+                VALUES (?, 'property', ?, ?, ?, ?, ?, '', '')
                 """,
                 (stored_path, title, identifier, body, stat.st_mtime_ns, stat.st_size),
             )
@@ -308,33 +466,46 @@ def _index_property_files(
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(db_path)
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS documents (
-            id INTEGER PRIMARY KEY,
-            path TEXT NOT NULL UNIQUE,
-            kind TEXT NOT NULL,
-            title TEXT NOT NULL,
-            identifier TEXT NOT NULL,
-            body TEXT NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            size INTEGER NOT NULL
+    connection = sqlite3.connect(db_path, timeout=30.0)
+    try:
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                identifier TEXT NOT NULL,
+                body TEXT NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                package TEXT NOT NULL DEFAULT '',
+                api_scope TEXT NOT NULL DEFAULT ''
+            )
+            """
         )
-        """
-    )
-    connection.execute(
-        """
-        CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
-            title, identifier, body, tokenize = 'unicode61'
+        connection.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+                title, identifier, body, tokenize = 'unicode61'
+            )
+            """
         )
-        """
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-    )
-    connection.commit()
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        added_columns = _ensure_scope_columns(connection)
+        metadata = dict(connection.execute("SELECT key, value FROM index_metadata"))
+        if added_columns or metadata.get("scope_metadata_version") != SCOPE_METADATA_VERSION:
+            _migrate_scope_metadata(connection)
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        connection.close()
+        raise
     return connection
 
 
@@ -443,6 +614,9 @@ def index_corpus(
             }
             for path in _files_for_kind(docs_root, kind):
                 relative = path.relative_to(docs_root).as_posix()
+                package, api_scope = classify_document_path(kind, relative)
+                if kind == "api" and api_scope == "nav":
+                    continue
                 seen.add(relative)
                 stat = path.stat()
                 prior = existing.get(relative)
@@ -457,18 +631,26 @@ def index_corpus(
                     connection.execute(
                         """
                         UPDATE documents
-                        SET kind = ?, title = ?, identifier = ?, body = ?, mtime_ns = ?, size = ?
+                        SET kind = ?, title = ?, identifier = ?, body = ?, mtime_ns = ?,
+                            size = ?, package = ?, api_scope = ?
                         WHERE id = ?
                         """,
-                        (kind, title, identifier, body, stat.st_mtime_ns, stat.st_size, row_id),
+                        (
+                            kind, title, identifier, body, stat.st_mtime_ns, stat.st_size,
+                            package, api_scope, row_id,
+                        ),
                     )
                 else:
                     cursor = connection.execute(
                         """
-                        INSERT INTO documents (path, kind, title, identifier, body, mtime_ns, size)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO documents
+                            (path, kind, title, identifier, body, mtime_ns, size, package, api_scope)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (relative, kind, title, identifier, body, stat.st_mtime_ns, stat.st_size),
+                        (
+                            relative, kind, title, identifier, body, stat.st_mtime_ns,
+                            stat.st_size, package, api_scope,
+                        ),
                     )
                     row_id = cursor.lastrowid
                 connection.execute(
@@ -538,6 +720,135 @@ def _normalize(value: str) -> str:
     return "".join(WORD_RE.findall(value)).lower()
 
 
+def _matches_cue(query: str, patterns: tuple[str, ...]) -> bool:
+    lower = query.lower()
+    return any(re.search(pattern, lower) for pattern in patterns)
+
+
+def has_property_cue(query: str) -> bool:
+    return bool(re.search(_PROPERTY_CUE_PATTERN, query.lower()))
+
+
+def infer_scope_intent(query: str) -> str | None:
+    if _matches_cue(query, _UE_CUE_PATTERNS):
+        return "ue"
+    if _matches_cue(query, _SCHEMA_CUE_PATTERNS):
+        return "schema"
+    if _matches_cue(query, _OOB_CUE_PATTERNS):
+        return "oob"
+    return None
+
+
+def infer_query_intent(query: str) -> tuple[str | None, str | None]:
+    if has_property_cue(query):
+        return None, "property"
+    return infer_scope_intent(query), None
+
+
+def strip_scope_cues(query: str) -> str:
+    text = query
+    for pattern in (
+        *_UE_CUE_PATTERNS,
+        *_SCHEMA_CUE_PATTERNS,
+        *_OOB_CUE_PATTERNS,
+        _PROPERTY_CUE_PATTERN,
+    ):
+        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
+    return " ".join(text.split())
+
+
+def _camel_parts(token: str) -> list[str]:
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", token)
+    expanded = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", expanded)
+    return [part for part in re.split(r"[^A-Za-z0-9]+", expanded) if part]
+
+
+def identifier_tokens(value: str) -> list[str]:
+    tokens: list[str] = []
+    for chunk in re.findall(r"[A-Za-z0-9]+", value):
+        tokens.extend(part.lower() for part in _camel_parts(chunk))
+    return tokens
+
+
+def _identifier_token_variants(token: str) -> set[str]:
+    expanded: set[str] = set()
+    for variant in _token_variants(token.lower()):
+        lowered = variant.lower()
+        expanded.add(lowered)
+        expanded.update(_IDENTIFIER_SYNONYMS.get(lowered, ()))
+    return expanded
+
+
+def _identifier_query_tokens(query: str) -> list[str]:
+    tokens: list[str] = []
+    for chunk in re.findall(r"[A-Za-z0-9_$]+", query):
+        tokens.extend(identifier_tokens(chunk))
+    return list(
+        dict.fromkeys(
+            token
+            for token in tokens
+            if token not in STOP_WORDS and token not in _SCOPE_CUE_WORDS
+        )
+    )
+
+
+def identifier_matches(query: str, identifier: str) -> bool:
+    query_tokens = _identifier_query_tokens(query)
+    if not query_tokens:
+        return False
+    identifier_set = set(identifier_tokens(identifier))
+    if not identifier_set:
+        return False
+    return all(
+        bool(_identifier_token_variants(token) & identifier_set)
+        for token in query_tokens
+    )
+
+
+def identifier_match_quality(query: str, identifier: str) -> int:
+    if not identifier_matches(query, identifier):
+        return 1
+    query_tokens = _identifier_query_tokens(query)
+    identifier_tokens_list = identifier_tokens(identifier)
+    if len(query_tokens) == len(identifier_tokens_list):
+        return 0
+    if "".join(query_tokens) == "".join(identifier_tokens_list):
+        return 0
+    return 1
+
+
+def is_exact_identifier(query: str, identifier: str) -> bool:
+    normalized_query = _normalize(query)
+    normalized_identifier = _normalize(identifier)
+    if not normalized_query or not normalized_identifier:
+        return False
+    if normalized_query == normalized_identifier:
+        return True
+    raw_tokens = [
+        token for token in TOKEN_RE.findall(query)
+        if token.lower() not in STOP_WORDS
+    ]
+    return (
+        len(raw_tokens) == 1
+        and _normalize(raw_tokens[0]) == normalized_identifier
+    )
+
+
+def format_result_label(result: SearchResult) -> str:
+    if result.kind == "api":
+        tags = {
+            "oob": "API·OOB",
+            "ue": "API·UE",
+            "schema": "SCHEMA",
+            "other": "API·OTHER",
+        }
+        tag = tags.get(result.api_scope, "API")
+    else:
+        tag = result.kind.upper()
+    package = f" — {result.package}" if result.package else ""
+    return f"[{tag}] {result.identifier}{package}"
+
+
 def _snippet(body: str, terms: list[str], maximum: int = 320) -> str:
     normalized_terms = [_normalize(term) for term in terms]
     for sentence in re.split(r"(?<=[.!?])\s+", body):
@@ -553,99 +864,245 @@ def _snippet(body: str, terms: list[str], maximum: int = 320) -> str:
     return excerpt
 
 
+def _search_detailed(
+    db_path: Path,
+    query: str,
+    kinds: list[str],
+    limit: int = 8,
+    candidate_limit: int = 40,
+    scope: str = "auto",
+    explicit_kinds: bool = False,
+) -> tuple[list[SearchResult], str | None, str, list[str]]:
+    if scope not in SCOPES:
+        raise ValueError(f"Unknown scope {scope!r}; choose from {', '.join(SCOPES)}.")
+    effective_kinds = list(dict.fromkeys(kind for kind in kinds if kind in KINDS))
+    if not effective_kinds:
+        return [], None, scope, []
+    property_intent = False
+    if (
+        scope in ("auto", "all")
+        and not explicit_kinds
+        and "property" in effective_kinds
+        and has_property_cue(query)
+    ):
+        effective_kinds = ["property"]
+        property_intent = True
+    inferred_scope = None
+    if scope == "auto" and not property_intent and "api" in effective_kinds:
+        inferred_scope = infer_scope_intent(query)
+    hard_scope = None
+    if scope in ("oob", "ue", "schema"):
+        hard_scope = scope
+    elif inferred_scope:
+        hard_scope = inferred_scope
+    search_query = query
+    if scope != "all" and "api" in effective_kinds:
+        stripped = strip_scope_cues(query)
+        if stripped and _query_expression(stripped)[0]:
+            search_query = stripped
+    expression, terms = _query_expression(search_query)
+    if not expression:
+        expression, terms = _query_expression(query)
+    if not expression:
+        return [], None, scope, effective_kinds
+
+    original_tokens, token_terms, camel_terms = _query_terms(query)
+    identifier_terms = list(
+        dict.fromkeys(
+            [
+                *original_tokens,
+                *(variant for variant in token_terms if variant != variant.lower()),
+                *camel_terms,
+            ]
+        )
+    )
+    nav_placeholders = ",".join("?" for _ in NAV_API_PATHS)
+
+    def _conditions(
+        kind_list: list[str],
+        scope_filter: str | None,
+    ) -> tuple[str, list[Any]]:
+        placeholders = ",".join("?" for _ in kind_list)
+        clauses = [f"d.kind IN ({placeholders})", f"d.path NOT IN ({nav_placeholders})"]
+        params: list[Any] = [*kind_list, *NAV_API_PATHS]
+        if scope_filter:
+            if scope_filter == "other":
+                clauses.append("(d.api_scope = 'other' OR d.api_scope = '')")
+            else:
+                clauses.append("d.api_scope = ?")
+                params.append(scope_filter)
+        return " AND ".join(clauses), params
+
+    connection = _connect(db_path)
+    try:
+        def _run(scope_filter: str | None, preference_mode: str) -> list[SearchResult]:
+            rows: list[tuple[Any, ...]] = []
+
+            def add_fts(kind_list: list[str], scope_override: str | None) -> None:
+                where, params = _conditions(kind_list, scope_override)
+                fetched = connection.execute(
+                    f"""
+                    SELECT d.id, d.kind, d.path, d.title, d.identifier, d.body,
+                           bm25(documents_fts, 5.0, 8.0, 1.0) AS score,
+                           d.package, d.api_scope
+                    FROM documents_fts
+                    JOIN documents d ON d.id = documents_fts.rowid
+                    WHERE documents_fts MATCH ? AND {where}
+                    ORDER BY score
+                    LIMIT ?
+                    """,
+                    (expression, *params, max(1, candidate_limit)),
+                ).fetchall()
+                rows.extend(fetched)
+
+            if scope_filter:
+                add_fts(effective_kinds, scope_filter)
+            elif preference_mode == "auto" and "api" in effective_kinds:
+                for api_scope in ("oob", "ue", "other", "schema"):
+                    add_fts(["api"], api_scope)
+                non_api = [kind for kind in effective_kinds if kind != "api"]
+                if non_api:
+                    add_fts(non_api, None)
+            else:
+                add_fts(effective_kinds, None)
+
+            known_ids = {row[0] for row in rows}
+            where_all, params_all = _conditions(effective_kinds, scope_filter)
+            if identifier_terms:
+                id_placeholders = ",".join("?" for _ in identifier_terms)
+                direct_matches = connection.execute(
+                    f"""
+                    SELECT d.id, d.kind, d.path, d.title, d.identifier, d.body,
+                           0.0, d.package, d.api_scope
+                    FROM documents d
+                    WHERE lower(d.identifier) IN ({id_placeholders}) AND {where_all}
+                    """,
+                    (*[term.lower() for term in identifier_terms], *params_all),
+                ).fetchall()
+                for row in direct_matches:
+                    if row[0] not in known_ids:
+                        rows.append(row)
+                        known_ids.add(row[0])
+
+            if _identifier_query_tokens(query):
+                scanned = connection.execute(
+                    f"SELECT d.id, d.identifier FROM documents d WHERE {where_all}",
+                    params_all,
+                ).fetchall()
+                matched: list[tuple[int, int, str, int]] = []
+                for row_id, identifier in scanned:
+                    if row_id in known_ids:
+                        continue
+                    exact_flag = is_exact_identifier(query, identifier)
+                    if exact_flag or identifier_matches(query, identifier):
+                        matched.append(
+                            (
+                                0 if exact_flag else 1,
+                                len(identifier),
+                                identifier.lower(),
+                                row_id,
+                            )
+                        )
+                matched.sort()
+                cap = max(candidate_limit * 4, 100)
+                matched_ids = [item[3] for item in matched[:cap]]
+                for start in range(0, len(matched_ids), 500):
+                    chunk = matched_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    fetched = connection.execute(
+                        f"""
+                        SELECT d.id, d.kind, d.path, d.title, d.identifier, d.body,
+                               0.0, d.package, d.api_scope
+                        FROM documents d
+                        WHERE d.id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                    rows.extend(fetched)
+                    known_ids.update(row[0] for row in fetched)
+
+            results: list[SearchResult] = []
+            for row in rows:
+                identifier = row[4]
+                exact = is_exact_identifier(query, identifier)
+                identifier_match = exact or identifier_matches(query, identifier)
+                results.append(
+                    SearchResult(
+                        row_id=row[0],
+                        kind=row[1],
+                        path=row[2],
+                        title=row[3],
+                        identifier=identifier,
+                        body=row[5],
+                        bm25=float(row[6]),
+                        exact=exact,
+                        identifier_match=identifier_match,
+                        package=row[7] or "",
+                        api_scope=row[8] or "",
+                    )
+                )
+
+            def scope_priority(result: SearchResult) -> int:
+                if preference_mode == "all":
+                    return 0
+                if result.kind != "api":
+                    return 2
+                return API_SCOPE_PRIORITY.get(result.api_scope, 2)
+
+            results.sort(
+                key=lambda result: (
+                    not result.exact,
+                    not result.identifier_match,
+                    scope_priority(result),
+                    KIND_PRIORITY.get(result.kind, 3),
+                    identifier_match_quality(query, result.identifier),
+                    result.bm25,
+                    result.identifier.lower(),
+                    result.path,
+                )
+            )
+            return results[:limit]
+
+        if hard_scope:
+            results = _run(hard_scope, "all")
+            if results:
+                return results, None, hard_scope, effective_kinds
+            fallback_preference = "auto" if scope == "auto" else "all"
+            broader = _run(None, fallback_preference)
+            inferred_label = (
+                "inferred " if scope == "auto" and hard_scope == inferred_scope else ""
+            )
+            warning = (
+                f"No results in {inferred_label}scope '{hard_scope}'; showing broader "
+                f"{'auto-ranked' if fallback_preference == 'auto' else 'all-scope'} results."
+            )
+            return broader, warning, fallback_preference, effective_kinds
+
+        preference = "auto" if scope == "auto" else "all"
+        return _run(None, preference), None, preference, effective_kinds
+    finally:
+        connection.close()
+
+
 def search(
     db_path: Path,
     query: str,
     kinds: list[str],
     limit: int = 8,
     candidate_limit: int = 40,
+    scope: str = "auto",
+    explicit_kinds: bool = False,
 ) -> list[SearchResult]:
-    expression, terms = _query_expression(query)
-    if not expression:
-        return []
-    placeholders = ",".join("?" for _ in kinds)
-    connection = _connect(db_path)
-    try:
-        rows = connection.execute(
-            f"""
-            SELECT d.id, d.kind, d.path, d.title, d.identifier, d.body,
-                   bm25(documents_fts, 5.0, 8.0, 1.0) AS score
-            FROM documents_fts
-            JOIN documents d ON d.id = documents_fts.rowid
-            WHERE documents_fts MATCH ? AND d.kind IN ({placeholders})
-            ORDER BY score
-            LIMIT ?
-            """,
-            (expression, *kinds, candidate_limit),
-        ).fetchall()
-        original_tokens, token_terms, camel_terms = _query_terms(query)
-        identifier_terms = list(
-            dict.fromkeys(
-                [
-                    *original_tokens,
-                    *(variant for variant in token_terms if variant != variant.lower()),
-                    *camel_terms,
-                ]
-            )
-        )
-        if identifier_terms:
-            id_placeholders = ",".join("?" for _ in identifier_terms)
-            direct_matches = connection.execute(
-                f"""
-                SELECT d.id, d.kind, d.path, d.title, d.identifier, d.body, 0.0
-                FROM documents d
-                WHERE lower(d.identifier) IN ({id_placeholders})
-                  AND d.kind IN ({placeholders})
-                """,
-                (*[term.lower() for term in identifier_terms], *kinds),
-            ).fetchall()
-            known_ids = {row[0] for row in rows}
-            rows.extend(row for row in direct_matches if row[0] not in known_ids)
-    finally:
-        connection.close()
-    normalized_query = _normalize(query)
-    query_identifier_tokens = {
-        _normalize(token) for token in original_tokens if _normalize(token)
-    }
-    results = [
-        SearchResult(
-            row_id=row[0],
-            kind=row[1],
-            path=row[2],
-            title=row[3],
-            identifier=row[4],
-            body=row[5],
-            bm25=float(row[6]),
-            exact=bool(
-                normalized_query
-                and normalized_query == _normalize(row[4])
-            ),
-            identifier_match=bool(
-                (
-                    identifier_terms
-                    and _normalize(row[4])
-                    in {_normalize(token) for token in identifier_terms}
-                )
-                or (
-                    len(query_identifier_tokens) > 1
-                    and query_identifier_tokens.issubset(
-                        {_normalize(token) for token in WORD_RE.findall(row[4])}
-                    )
-                )
-            ),
-        )
-        for row in rows
-    ]
-    kind_priority = {"api": 0, "property": 0, "rest": 1, "core": 3}
-    results.sort(
-        key=lambda result: (
-            not result.exact,
-            not result.identifier_match,
-            kind_priority[result.kind],
-            result.bm25,
-        )
+    results, _, _, _ = _search_detailed(
+        db_path,
+        query,
+        kinds,
+        limit=limit,
+        candidate_limit=candidate_limit,
+        scope=scope,
+        explicit_kinds=explicit_kinds,
     )
-    return results[:limit]
+    return results
 
 
 def _is_wsl() -> bool:
@@ -1000,6 +1457,8 @@ def rerank(
             result.exact,
             scores.get(result.row_id),
             result.identifier_match,
+            result.package,
+            result.api_scope,
         )
         for result in results
     ]
@@ -1033,12 +1492,35 @@ def run_search(
     on_status: Any = None,
     provider: str = "local",
     api_key_env: str | None = None,
+    scope: str = "auto",
+    explicit_kinds: bool = False,
 ) -> SearchOutcome:
-    candidates = search(db_path, query, kinds, limit=max(limit, 10) if use_ai else limit)
+    candidates, scope_warning, scope_used, effective_kinds = _search_detailed(
+        db_path,
+        query,
+        kinds,
+        limit=max(limit, 10) if use_ai else limit,
+        scope=scope,
+        explicit_kinds=explicit_kinds,
+    )
+    kind_tuple = tuple(effective_kinds)
     if not use_ai or not candidates:
-        return SearchOutcome(candidates[:limit])
+        return SearchOutcome(
+            candidates[:limit],
+            warning=scope_warning,
+            scope_used=scope_used,
+            effective_kinds=kind_tuple,
+        )
     if len(candidates) < 2:
-        return SearchOutcome(candidates[:limit], warning="Need at least two candidates for AI ranking.")
+        warning = "Need at least two candidates for AI ranking."
+        if scope_warning:
+            warning = f"{scope_warning} {warning}"
+        return SearchOutcome(
+            candidates[:limit],
+            warning=warning,
+            scope_used=scope_used,
+            effective_kinds=kind_tuple,
+        )
     resolved_model = model_for_provider(provider, model) or "(model not configured)"
     if on_status:
         if provider == "local":
@@ -1058,7 +1540,13 @@ def run_search(
             provider=provider,
             api_key_env=api_key_env,
         )
-        return SearchOutcome(ranked[:limit], ranking=metadata)
+        return SearchOutcome(
+            ranked[:limit],
+            ranking=metadata,
+            warning=scope_warning,
+            scope_used=scope_used,
+            effective_kinds=kind_tuple,
+        )
     except (
         OSError,
         urllib.error.URLError,
@@ -1069,9 +1557,14 @@ def run_search(
         TypeError,
         json.JSONDecodeError,
     ) as error:
+        warning = f"AI ranking unavailable; showing lexical results: {error}"
+        if scope_warning:
+            warning = f"{scope_warning} {warning}"
         return SearchOutcome(
             candidates[:limit],
-            warning=f"AI ranking unavailable; showing lexical results: {error}",
+            warning=warning,
+            scope_used=scope_used,
+            effective_kinds=kind_tuple,
         )
 
 
@@ -1101,7 +1594,25 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--docs-root", type=Path, default=DEFAULT_DOCS_ROOT)
     parser.add_argument("--version", "--fix-pack", dest="version", help="Source documentation version/fix pack")
     parser.add_argument("--db", type=Path, help="Override the source-specific index path")
-    parser.add_argument("--kind", nargs="+", choices=KINDS, default=DEFAULT_KINDS)
+    parser.add_argument(
+        "--kind",
+        nargs="+",
+        choices=KINDS,
+        default=None,
+        help="Document kinds to search/index (default: api rest property)",
+    )
+
+
+def _add_scope_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--scope",
+        choices=SCOPES,
+        default="auto",
+        help=(
+            "API scope: auto (infer from the query), oob (out-of-box Java APIs), "
+            "ue (user exits), schema (XSD/XML/JSON), or all (no scope preference)"
+        ),
+    )
 
 
 def _print_results(results: list[SearchResult], query: str) -> None:
@@ -1113,7 +1624,7 @@ def _print_results(results: list[SearchResult], query: str) -> None:
         exact = " exact-identifier" if result.exact else ""
         if result.identifier_match and not result.exact:
             exact = " identifier-match"
-        print(f"{number}. [{result.kind.upper()}]{exact} {result.identifier}")
+        print(f"{number}. {format_result_label(result)}{exact}")
         print(f"   source: {result.path}")
         score = f"BM25={result.bm25:.4f} (lower is better)"
         if result.relevance is not None:
@@ -1144,6 +1655,7 @@ def main(argv: list[str] | None = None) -> int:
     search_parser.add_argument("--no-rerank", "--lexical", dest="no_rerank", action="store_true",
                                help="Use lexical search only")
     search_parser.set_defaults(no_rerank=False)
+    _add_scope_option(search_parser)
     _add_provider_options(search_parser)
     tui_parser = subparsers.add_parser("tui", help="Open the interactive terminal interface")
     _add_common_options(tui_parser)
@@ -1151,8 +1663,11 @@ def main(argv: list[str] | None = None) -> int:
     _add_provider_options(tui_parser)
     tui_parser.add_argument("--no-rerank", "--lexical", dest="no_rerank", action="store_true",
                             help="Start in lexical-only mode")
+    _add_scope_option(tui_parser)
 
     args = parser.parse_args(argv)
+    args.kind_explicit = args.kind is not None
+    args.kind = list(args.kind) if args.kind is not None else list(DEFAULT_KINDS)
     if args.command in (None, "tui"):
         from .tui import run_tui
 
@@ -1199,6 +1714,8 @@ def main(argv: list[str] | None = None) -> int:
         args.model,
         provider=args.provider,
         api_key_env=args.api_key_env,
+        scope=args.scope,
+        explicit_kinds=args.kind_explicit,
     )
     if outcome.warning:
         print(outcome.warning, file=sys.stderr)
