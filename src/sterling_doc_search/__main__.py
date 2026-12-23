@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+import difflib
+from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
@@ -122,13 +124,13 @@ _SCOPE_CUE_WORDS = frozenset({
     "openapi",
 })
 _IDENTIFIER_SYNONYMS = {
-    "update": {"update", "change", "modify", "edit", "set"},
-    "change": {"change", "update", "modify", "edit"},
-    "modify": {"modify", "change", "update", "edit"},
-    "edit": {"edit", "change", "update", "modify"},
-    "create": {"create", "add", "new"},
+    "update": {"update", "change", "modify", "edit", "set", "adjust"},
+    "change": {"change", "update", "modify", "edit", "manage"},
+    "modify": {"modify", "change", "update", "edit", "manage"},
+    "edit": {"edit", "change", "update", "modify", "manage"},
+    "create": {"create", "add", "new", "manage"},
     "add": {"add", "create"},
-    "delete": {"delete", "remove"},
+    "delete": {"delete", "remove", "manage"},
     "remove": {"remove", "delete"},
     "get": {"get", "retrieve", "fetch"},
     "retrieve": {"retrieve", "get", "fetch"},
@@ -136,6 +138,13 @@ _IDENTIFIER_SYNONYMS = {
     "verify": {"verify", "validate", "check"},
     "check": {"check", "validate", "verify"},
 }
+_TYPO_VOCAB = (
+    "inventory", "adjust", "manage", "modify", "order", "shipment", "item",
+    "release", "schedule", "reserve", "supply", "demand", "promotion",
+    "price", "catalog", "organization", "enterprise", "customer", "invoice",
+    "payment", "return", "transfer", "receipt", "receive", "task", "wave",
+    "node", "capacity", "audit", "property", "sender",
+)
 
 
 class _HTMLText(HTMLParser):
@@ -691,7 +700,8 @@ def _index_path(args: argparse.Namespace) -> Path:
     return args.db or default_index_path(args.docs_root, args.version)
 
 
-def _token_variants(token: str) -> list[str]:
+@lru_cache(maxsize=4096)
+def _cached_token_variants(token: str) -> tuple[str, ...]:
     lower = token.lower()
     variants = [token]
     if len(lower) > 4:
@@ -706,7 +716,13 @@ def _token_variants(token: str) -> list[str]:
             variants.extend((stem, stem + "e"))
         elif lower.endswith("s") and not lower.endswith("ss"):
             variants.append(lower[:-1])
-    return list(dict.fromkeys(variant for variant in variants if variant))
+        if lower not in _TYPO_VOCAB:
+            variants.extend(difflib.get_close_matches(lower, _TYPO_VOCAB, n=2, cutoff=0.78))
+    return tuple(dict.fromkeys(variant for variant in variants if variant))
+
+
+def _token_variants(token: str) -> list[str]:
+    return list(_cached_token_variants(token))
 
 
 def _query_terms(query: str) -> tuple[list[str], list[str], list[str]]:
@@ -1105,12 +1121,19 @@ def _search_detailed(
                     return 0
                 return API_SCOPE_PRIORITY.get(result.api_scope, 2)
 
+            def _is_deprecated_result(result: SearchResult) -> bool:
+                if result.kind != "api":
+                    return False
+                head = result.body[:240].lstrip()
+                return head.startswith("Deprecated.") or "Deprecated. Replaced by " in head
+
             results.sort(
                 key=lambda result: (
                     not result.exact,
                     not result.identifier_match,
                     scope_priority(result),
                     KIND_PRIORITY.get(result.kind, 3),
+                    _is_deprecated_result(result),
                     identifier_match_quality(query, result.identifier),
                     result.bm25,
                     result.identifier.lower(),
